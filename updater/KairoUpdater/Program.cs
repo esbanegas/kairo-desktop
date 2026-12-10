@@ -9,10 +9,15 @@
  *   kairo-updater.exe --script <path> --pid <electronPid> [--restart]
  */
 
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.ServiceProcess;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+
+// kairo-updater.exe solo existe para Windows (win-x64); lo usan ServiceController y Process.
+[assembly: System.Runtime.Versioning.SupportedOSPlatform("windows")]
 
 // ── Parse arguments ───────────────────────────────────────────────────────────
 string? scriptPath = null;
@@ -127,38 +132,82 @@ if (targetPid > 0)
     }
 }
 
-// ── Wait for the backend to actually die ─────────────────────────────────────
-// Electron llama a stopBackend() (taskkill /IM ENLIPWebApi.exe /F) antes de
-// lanzar este updater, pero taskkill retorna cuando SOLICITA la terminacion, no
-// cuando Windows ya libero los handles. ENLIPWebApi.exe pesa ~148 MB: si todavia
-// esta abierto cuando extraemos backend.zip encima, ExtractToFile lanza
-// excepcion, se hace rollback y la actualizacion no se aplica.
-// Se espera al nombre del proceso (no a un PID) a proposito: el backend se lanza
-// detached y puede haber sobrevivido a una sesion anterior de Electron, asi que
-// este updater no conoce su PID.
-const string BackendProcessName = "ENLIPWebApi";
-var backendWait = Stopwatch.StartNew();
-while (backendWait.ElapsedMilliseconds < 20_000)
+// ── Servidor con el backend como servicio de Windows (F4R, paso 2) ─────────
+// docs/acceso-web-y-servicio/fases/F4R-servidor-siempre-arriba.md.
+// En un Servidor con servicio, ENLIPWebApi.exe corre con la cuenta virtual
+// NT SERVICE\KairoPOSApi: este proceso (usuario sin elevar) NO puede matarlo,
+// pero el instalador da a ese usuario permiso para detener e iniciar el
+// servicio. Sin servicio (Standalone, Cliente, Servidor antiguo) todo sigue
+// exactamente como antes.
+const string BackendServiceName = "KairoPOSApi";
+using var backendService = OpenBackendService(BackendServiceName);
+var updatesBackend = script.Packages.Any(p => p.Name == "backend");
+string? backendServiceError = null;
+if (backendService != null)
 {
-    var running = Process.GetProcessesByName(BackendProcessName);
-    if (running.Length == 0) break;
-    foreach (var p in running) p.Dispose();
-    Log($"Waiting for {BackendProcessName}.exe to exit...");
-    await Task.Delay(1000);
-}
-foreach (var stubborn in Process.GetProcessesByName(BackendProcessName))
-{
-    try
+    Log($"Servicio {BackendServiceName} detectado (estado: {StatusOf(backendService)}).");
+    if (updatesBackend)
     {
-        Log($"WARNING: {BackendProcessName}.exe still running after 20s. Forcing kill...");
-        stubborn.Kill(true);
-        stubborn.WaitForExit(5000);
+        var stopError = StopBackendService(backendService, Log);
+        if (stopError != null)
+        {
+            Log($"ERROR: no se pudo detener el servicio: {stopError}");
+            backendServiceError = $"No se pudo detener el servidor de Kairo para actualizarlo: {stopError}. No se cambio nada.";
+        }
     }
-    catch (Exception ex) { Log($"WARNING: could not kill {BackendProcessName}.exe: {ex.Message}"); }
-    finally { stubborn.Dispose(); }
+    else
+    {
+        Log("La actualizacion no trae backend: el servicio no se toca.");
+    }
 }
 
-await Task.Delay(1000); // extra buffer for file handles to release
+// Sin servicio, se espera (y si hace falta se mata) el backend que lanzo
+// Electron. Con servicio, solo si se detuvo para reemplazar el backend: asi
+// se espera a que el proceso suelte los archivos.
+if (backendService == null || (updatesBackend && backendServiceError == null))
+{
+    // ── Wait for the backend to actually die ─────────────────────────────────────
+    // Electron llama a stopBackend() (taskkill /IM ENLIPWebApi.exe /F) antes de
+    // lanzar este updater, pero taskkill retorna cuando SOLICITA la terminacion, no
+    // cuando Windows ya libero los handles. ENLIPWebApi.exe pesa ~148 MB: si todavia
+    // esta abierto cuando extraemos backend.zip encima, ExtractToFile lanza
+    // excepcion, se hace rollback y la actualizacion no se aplica.
+    // Se espera al nombre del proceso (no a un PID) a proposito: el backend se lanza
+    // detached y puede haber sobrevivido a una sesion anterior de Electron, asi que
+    // este updater no conoce su PID.
+    const string BackendProcessName = "ENLIPWebApi";
+    var backendWait = Stopwatch.StartNew();
+    while (backendWait.ElapsedMilliseconds < 20_000)
+    {
+        var running = Process.GetProcessesByName(BackendProcessName);
+        if (running.Length == 0) break;
+        foreach (var p in running) p.Dispose();
+        Log($"Waiting for {BackendProcessName}.exe to exit...");
+        await Task.Delay(1000);
+    }
+    foreach (var stubborn in Process.GetProcessesByName(BackendProcessName))
+    {
+        try
+        {
+            Log($"WARNING: {BackendProcessName}.exe still running after 20s. Forcing kill...");
+            stubborn.Kill(true);
+            stubborn.WaitForExit(5000);
+        }
+        catch (Exception ex) { Log($"WARNING: could not kill {BackendProcessName}.exe: {ex.Message}"); }
+        finally { stubborn.Dispose(); }
+    }
+
+    await Task.Delay(1000); // extra buffer for file handles to release
+}
+
+// Con servicio: aunque ya este detenido, Windows (o el antivirus revisando el
+// .exe) puede tener ENLIPWebApi.exe abierto un momento mas. Se espera a poder
+// abrirlo en exclusiva para no fallar la extraccion por un bloqueo pasajero.
+if (backendService != null && updatesBackend && backendServiceError == null)
+{
+    var backendDest = script.Packages.First(p => p.Name == "backend").Dest;
+    await WaitForFileUnlocked(Path.Combine(backendDest, "ENLIPWebApi.exe"), TimeSpan.FromSeconds(30), Log);
+}
 
 // ── Create backup of current binaries ────────────────────────────────────────
 var backupDir = Path.Combine(script.AppRoot, "updater", "backup");
@@ -195,11 +244,13 @@ foreach (var pkg in script.Packages)
 }
 
 // ── Apply packages ────────────────────────────────────────────────────────────
-bool success = true;
-string? failureReason = null;
+bool success = backendServiceError == null;
+string? failureReason = backendServiceError;
+var anyPackageApplied = false;
 
 foreach (var pkg in script.Packages)
 {
+    if (!success) break; // no se pudo detener el servicio: no se toca nada
     if (pkg.Name == "updater") continue; // ya se manejo arriba, en SelfUpdate()
 
     Log($"Applying {pkg.Name} from {pkg.Source}...");
@@ -212,6 +263,7 @@ foreach (var pkg in script.Packages)
         }
 
         Directory.CreateDirectory(pkg.Dest);
+        anyPackageApplied = true;
 
         // Extract zip, skipping protected files
         using var zip = ZipFile.OpenRead(pkg.Source);
@@ -247,6 +299,21 @@ foreach (var pkg in script.Packages)
     }
 }
 
+// ── F4R: arrancar el servicio con el backend nuevo ──────────────────────────
+// Si no arranca, se trata como actualizacion fallida: se restaura la version
+// anterior (abajo) y se vuelve a iniciar el servicio con ella.
+if (success && backendService != null && updatesBackend)
+{
+    var startError = StartBackendService(backendService, Log);
+    if (startError != null)
+    {
+        Log($"ERROR: el servicio no arranco con el backend nuevo: {startError}");
+        success = false;
+        failureReason = $"El servidor de Kairo no arranco con la version nueva ({startError}). Se restauro la version anterior.";
+        StopBackendService(backendService, Log); // soltar los archivos antes de restaurar
+    }
+}
+
 // ── Update version.json ───────────────────────────────────────────────────────
 if (success && !string.IsNullOrEmpty(script.VersionJsonPath) && File.Exists(script.VersionJsonPath))
 {
@@ -275,7 +342,7 @@ if (success && !string.IsNullOrEmpty(script.VersionJsonPath) && File.Exists(scri
 }
 
 // ── Rollback on failure ───────────────────────────────────────────────────────
-if (!success)
+if (!success && anyPackageApplied)
 {
     Log("ROLLING BACK...");
     try
@@ -303,6 +370,15 @@ if (!success)
     {
         Log($"CRITICAL: Rollback failed: {ex.Message}");
     }
+}
+
+// ── F4R: el Servidor nunca queda sin backend ────────────────────────────────
+// Con o sin exito, y aunque Electron lo haya detenido antes de lanzar este
+// updater, el servicio queda corriendo (con la version nueva o la anterior).
+if (backendService != null)
+{
+    var runError = StartBackendService(backendService, Log);
+    if (runError != null) Log($"ERROR: el servicio {BackendServiceName} no quedo corriendo: {runError}");
 }
 
 // ── Report the outcome back to the app ────────────────────────────────────────
@@ -384,6 +460,98 @@ static void SelfUpdate(UpdatePackage pkg, Action<string> log)
     File.Copy(pkg.Source, currentExePath, overwrite: true);
     log($"  OK: kairo-updater.exe reemplazado ({Path.GetFileName(oldPath)} pendiente de limpieza).");
 }
+
+// ── Servicio del backend (F4R) ───────────────────────────────────────────────
+// null si el servicio no existe (Standalone, Cliente, Servidor antiguo).
+static ServiceController? OpenBackendService(string name)
+{
+    if (!OperatingSystem.IsWindows()) return null;
+    var service = new ServiceController(name);
+    try
+    {
+        _ = service.Status;
+        return service;
+    }
+    catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception { NativeErrorCode: 1060 })
+    {
+        service.Dispose(); // ERROR_SERVICE_DOES_NOT_EXIST
+        return null;
+    }
+    catch (InvalidOperationException)
+    {
+        return service; // existe, pero este usuario no puede ni consultarlo: lo dira Stop/Start
+    }
+}
+
+static string StatusOf(ServiceController service)
+{
+    try { service.Refresh(); return service.Status.ToString(); }
+    catch (InvalidOperationException) { return "desconocido"; }
+}
+
+static string? StopBackendService(ServiceController service, Action<string> log)
+{
+    try
+    {
+        service.Refresh();
+        if (service.Status == ServiceControllerStatus.Stopped) { log("Servicio ya detenido."); return null; }
+        if (service.Status != ServiceControllerStatus.StopPending) { log("Deteniendo servicio..."); service.Stop(); }
+        service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(60));
+        log("Servicio detenido.");
+        return null;
+    }
+    catch (System.ServiceProcess.TimeoutException) { return "el servicio no se detuvo en 60 s"; }
+    catch (InvalidOperationException ex) { return DescribeServiceError(ex); }
+}
+
+static string? StartBackendService(ServiceController service, Action<string> log)
+{
+    try
+    {
+        service.Refresh();
+        if (service.Status == ServiceControllerStatus.Running) { log("Servicio en ejecucion."); return null; }
+        if (service.Status == ServiceControllerStatus.StopPending)
+            service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(60));
+        if (service.Status != ServiceControllerStatus.StartPending) { log("Iniciando servicio..."); service.Start(); }
+        service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(90));
+        log("Servicio en ejecucion.");
+        return null;
+    }
+    catch (System.ServiceProcess.TimeoutException) { return "el servicio no arranco en 90 s"; }
+    catch (InvalidOperationException ex) { return DescribeServiceError(ex); }
+}
+
+static async Task WaitForFileUnlocked(string path, TimeSpan timeout, Action<string> log)
+{
+    if (!File.Exists(path)) return;
+    var sw = Stopwatch.StartNew();
+    while (true)
+    {
+        try
+        {
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+            if (sw.Elapsed.TotalSeconds >= 1)
+                log($"{Path.GetFileName(path)} liberado tras {sw.Elapsed.TotalSeconds:0.0} s.");
+            return;
+        }
+        catch (IOException) when (sw.Elapsed < timeout)
+        {
+            await Task.Delay(500);
+        }
+        catch (Exception ex)
+        {
+            log($"WARNING: {Path.GetFileName(path)} sigue bloqueado: {ex.Message}");
+            return; // la extraccion fallara y se hara la vuelta atras, como antes
+        }
+    }
+}
+
+// Acceso denegado = otro usuario de Windows abrio Kairo en el Servidor (R-3):
+// solo el que lo instalo puede detener e iniciar el servicio.
+static string DescribeServiceError(InvalidOperationException ex) =>
+    ex.InnerException is Win32Exception { NativeErrorCode: 5 }
+        ? "este usuario de Windows no tiene permiso sobre el servidor de Kairo; actualice desde el usuario que instalo Kairo en esta PC"
+        : ex.InnerException?.Message ?? ex.Message;
 
 static void CopyDirectory(string source, string dest)
 {
