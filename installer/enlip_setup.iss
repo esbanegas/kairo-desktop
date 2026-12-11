@@ -1764,14 +1764,250 @@ begin
   end;
 end;
 
-{ PostgreSQL ya NO se instala aqui: se movio al asistente (ver la pagina de
-  verificacion), que es donde el usuario puede probar la conexion y corregir
-  los datos antes de que la instalacion termine. Aqui solo queda el firewall,
-  que no necesita interaccion. }
+{ ── Servidor como servicio de Windows (F4R paso 4) ───────────────────────
+  docs/acceso-web-y-servicio/fases/F4R-servidor-siempre-arriba.md
+
+  En modo Servidor el backend queda registrado como el servicio KairoPOSApi:
+  arranca con Windows sin que nadie inicie sesión y se reinicia si se cae.
+  El registro lo hace el propio backend (ENLIPWebApi.exe), el mismo código que
+  usa la invitación de Electron en los Servidores ya instalados:
+
+    1. --service-prepare-data, SIN elevar y como este usuario: comparte
+       C:\ProgramData\KairoPOS con la cuenta del servicio. El proceso elevado
+       nunca cambia permisos en esa carpeta (la controla el usuario).
+    2. --service-install con UN solo UAC: firewall (puerto 8855), servicio,
+       reinicio ante fallos, privilegios mínimos y permiso de este usuario
+       para detenerlo e iniciarlo (así las actualizaciones no piden UAC).
+    3. El resultado se lee de HKLM\SOFTWARE\KairoPOS\ServiceSetup: ShellExec
+       no entrega el código de salida de un proceso elevado.
+
+  Si se cancela el UAC o algo falla, Kairo queda instalado como antes de F4R
+  (Electron lanza su backend) y se puede activar después desde Configuración
+  → Servidor. }
+
+const
+  BackendServiceName = 'KairoPOSApi';
+  ServiceSetupResultKey = 'SOFTWARE\KairoPOS\ServiceSetup';
+  ScErrorServiceDoesNotExist = 1060;
+  ScErrorServiceNotActive = 1062;
+  ScErrorAccessDenied = 5;
+
+function BackendExePath: String;
+begin
+  Result := ExpandConstant('{app}\api\ENLIPWebApi.exe');
+end;
+
+function BackendServiceExists: Boolean;
+var
+  ResultCode: Integer;
+begin
+  { sc.exe por ruta completa (System32: el Setup corre en modo 64 bits). Devuelve el
+    código de Windows: 1060 si el servicio no existe. }
+  Result := Exec(ExpandConstant('{sys}\sc.exe'), 'query ' + BackendServiceName, '',
+    SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode <> ScErrorServiceDoesNotExist);
+end;
+
+{ Estado numérico de "sc query" (1 detenido, 2 iniciando, 3 deteniéndose,
+  4 en ejecución); no depende del idioma de Windows. 0 si no se pudo leer. }
+function BackendServiceState: Integer;
+var
+  ResultCode, I, P: Integer;
+  Output: TExecOutput;
+  Line: String;
+begin
+  Result := 0;
+  if not ExecAndCaptureOutput(ExpandConstant('{sys}\sc.exe'), 'query ' + BackendServiceName, '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) or (ResultCode <> 0) then
+    Exit;
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+  begin
+    Line := Output.StdOut[I];
+    if Pos('STATE', Uppercase(Line)) > 0 then
+    begin
+      P := Pos(':', Line);
+      if P > 0 then
+      begin
+        Line := Trim(Copy(Line, P + 1, Length(Line)));
+        Result := StrToIntDef(Copy(Line, 1, 1), 0);
+      end;
+      Exit;
+    end;
+  end;
+end;
+
+{ Reinstalar sobre un Servidor con servicio: hay que detenerlo antes de copiar,
+  porque tiene abierto ENLIPWebApi.exe. Lo puede hacer sin UAC el usuario que
+  lo activó. Devuelve '' si quedó detenido, o el motivo. }
+function StopBackendServiceForInstall: String;
+var
+  ResultCode, Waited: Integer;
+begin
+  Result := '';
+  if not BackendServiceExists then Exit;
+  Log('Servicio ' + BackendServiceName + ' presente: se detiene antes de copiar archivos.');
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop ' + BackendServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if ResultCode = ScErrorAccessDenied then
+  begin
+    Result := 'El servidor de Kairo está en ejecución como servicio de Windows y este usuario no tiene ' +
+              'permiso para detenerlo.' + #13#10#13#10 +
+              'Ejecuta el instalador con el usuario de Windows que instaló Kairo en esta PC.';
+    Exit;
+  end;
+  if (ResultCode <> 0) and (ResultCode <> ScErrorServiceNotActive) then
+    Log('sc stop devolvió ' + IntToStr(ResultCode) + '; se espera igual a que quede detenido.');
+  Waited := 0;
+  while (BackendServiceState <> 1) and (Waited < 60000) do
+  begin
+    Sleep(500);
+    Waited := Waited + 500;
+  end;
+  if BackendServiceState <> 1 then
+  begin
+    Result := 'No se pudo detener el servidor de Kairo (servicio ' + BackendServiceName + ').' + #13#10#13#10 +
+              'Reinicia la PC e intenta de nuevo.';
+    Exit;
+  end;
+  { Como el updater: el proceso puede tardar un instante en soltar el .exe. }
+  Sleep(1500);
+  Log('Servicio detenido.');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := StopBackendServiceForInstall;
+end;
+
+{ SID del usuario que instala: el que podrá detener e iniciar el servicio. }
+function GetCurrentUserSid: String;
+var
+  ResultCode, P, I: Integer;
+  Output: TExecOutput;
+  Line: String;
+begin
+  Result := '';
+  if not ExecAndCaptureOutput(ExpandConstant('{sys}\whoami.exe'), '/user /fo csv /nh', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) or (ResultCode <> 0) or
+     (GetArrayLength(Output.StdOut) = 0) then
+    Exit;
+  Line := Trim(Output.StdOut[0]);
+  P := Pos('","', Line);
+  if P = 0 then Exit;
+  Line := Copy(Line, P + 3, Length(Line));
+  StringChange(Line, '"', '');
+  Line := Trim(Line);
+  { Solo una cuenta de usuario (S-1-5-21-...) y solo dígitos y guiones: el SID
+    va como argumento del proceso elevado. }
+  if Pos('S-1-5-21-', Line) <> 1 then Exit;
+  for I := 1 to Length(Line) do
+    if not (((Line[I] >= '0') and (Line[I] <= '9')) or (Line[I] = '-') or (Line[I] = 'S')) then Exit;
+  Result := Line;
+end;
+
+{ Identificador de la solicitud para no leer un resultado viejo del registro. }
+function NewRequestId: String;
+begin
+  InitRand;
+  Result := Format('%.4x', [GetRand($10000)]) + Format('%.4x', [GetRand($10000)]) + '-' +
+            Format('%.4x', [GetRand($10000)]) + '-' + Format('%.4x', [GetRand($10000)]) + '-' +
+            Format('%.4x', [GetRand($10000)]) + '-' +
+            Format('%.4x', [GetRand($10000)]) + Format('%.4x', [GetRand($10000)]) + Format('%.4x', [GetRand($10000)]);
+end;
+
+function ServiceSetupSucceeded(const RequestId: String): Boolean;
+var
+  Json: String;
+begin
+  Result := False;
+  if not RegQueryStringValue(HKLM64, ServiceSetupResultKey, 'LastResult', Json) then
+  begin
+    Log('Servicio: no hay resultado en el registro.');
+    Exit;
+  end;
+  Log('Servicio: resultado ' + Json);
+  Result := (Pos('"requestId":"' + RequestId + '"', Json) > 0) and (Pos('"ok":true', Json) > 0);
+end;
+
+procedure WarnServiceNotActivated(const Reason: String);
+begin
+  MsgBox('El servidor de Kairo no quedó registrado para arrancar con Windows (' + Reason + ').' + #13#10#13#10 +
+         'Kairo quedó instalado y funciona mientras esté abierto en esta PC. Puedes activarlo después desde ' +
+         'Configuración → Servidor; hasta entonces, si el puerto 8855 no está abierto en el firewall, ' +
+         'las cajas en modo Cliente no podrán conectarse.', mbInformation, MB_OK);
+end;
+
+procedure RegisterBackendServiceElevated;
+var
+  ResultCode, ErrorCode: Integer;
+  Sid, RequestId: String;
+begin
+  WizardForm.StatusLabel.Caption := 'Preparando el servidor para arrancar con Windows...';
+  if not Exec(BackendExePath, '--service-prepare-data', ExpandConstant('{app}\api'),
+       SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+  begin
+    Log('Servicio: --service-prepare-data falló (código ' + IntToStr(ResultCode) + '). Se abre solo el firewall.');
+    OpenFirewallPortElevated;
+    WarnServiceNotActivated('no se pudieron preparar los datos');
+    Exit;
+  end;
+
+  Sid := GetCurrentUserSid;
+  if Sid = '' then
+  begin
+    Log('Servicio: no se pudo obtener el SID del usuario. Se abre solo el firewall.');
+    OpenFirewallPortElevated;
+    WarnServiceNotActivated('no se pudo identificar el usuario de Windows');
+    Exit;
+  end;
+
+  RequestId := NewRequestId;
+  WizardForm.StatusLabel.Caption := 'Registrando el servidor como servicio de Windows (requiere permisos de administrador)...';
+  Log('Solicitando elevación para registrar el servicio ' + BackendServiceName + '...');
+  if not ShellExec('runas', BackendExePath,
+       '--service-install --user-sid ' + Sid + ' --request-id ' + RequestId,
+       ExpandConstant('{app}\api'), SW_HIDE, ewWaitUntilTerminated, ErrorCode) then
+  begin
+    Log('Servicio: no se elevó o no se pudo lanzar, ErrorCode=' + IntToStr(ErrorCode));
+    WarnServiceNotActivated('se canceló el permiso de administrador');
+    Exit;
+  end;
+
+  if ServiceSetupSucceeded(RequestId) then
+    Log('Servicio ' + BackendServiceName + ' registrado y en ejecución.')
+  else
+    WarnServiceNotActivated('el detalle quedó en el registro de la instalación');
+end;
+
+{ Reinstalar en modo Standalone o Cliente sobre un Servidor con servicio: se
+  quita el servicio (con su propio UAC). Los datos no se tocan. }
+procedure RemoveBackendServiceElevated;
+var
+  ErrorCode: Integer;
+begin
+  if not BackendServiceExists then Exit;
+  if not FileExists(BackendExePath) then
+  begin
+    Log('ADVERTENCIA: hay servicio ' + BackendServiceName + ' pero no está ENLIPWebApi.exe para quitarlo.');
+    Exit;
+  end;
+  WizardForm.StatusLabel.Caption := 'Quitando el servicio del servidor (requiere permisos de administrador)...';
+  if not ShellExec('runas', BackendExePath, '--service-uninstall', ExpandConstant('{app}\api'),
+       SW_HIDE, ewWaitUntilTerminated, ErrorCode) or BackendServiceExists then
+  begin
+    Log('ADVERTENCIA: no se quitó el servicio ' + BackendServiceName + ', ErrorCode=' + IntToStr(ErrorCode));
+    MsgBox('Este equipo tenía el servidor de Kairo como servicio de Windows y no se pudo quitar.' + #13#10#13#10 +
+           'Un administrador puede quitarlo con: sc delete ' + BackendServiceName, mbInformation, MB_OK);
+  end;
+end;
+
+{ La fase elevada va después de escribir appsettings.json: el servicio arranca
+  en cuanto se registra y necesita la configuración. PostgreSQL ya NO se instala
+  aquí: se movió al asistente (ver la página de verificación). }
 procedure RunElevatedPhase;
 begin
   if ServerRadio.Checked then
-    OpenFirewallPortElevated;
+    RegisterBackendServiceElevated
+  else
+    RemoveBackendServiceElevated;
 end;
 
 procedure LockDownFileToAdmins(const FilePath: String);
@@ -1840,12 +2076,11 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    { La fase elevada va PRIMERO, mientras el supervisor que teclea las
-      credenciales UAC sigue presente frente a la máquina. Si falla no se
-      aborta la instalación: los archivos de configuración se escriben igual,
-      para que quede recuperable instalando PostgreSQL a mano después. }
-    RunElevatedPhase;
-
+    { Primero la configuración y después la fase elevada: en modo Servidor el
+      servicio arranca en cuanto se registra y lee appsettings.json (F4R). La
+      fase elevada sigue ocurriendo antes de terminar, con el supervisor que
+      teclea las credenciales UAC presente. Si falla no se aborta la
+      instalación: Kairo queda funcionando como antes de F4R. }
     WriteInstallConfig;
     if not ClientRadio.Checked then
     begin
@@ -1854,5 +2089,32 @@ begin
       if AutoModeRadio.Checked then
         WriteCredentialsFile;
     end;
+
+    RunElevatedPhase;
   end;
+end;
+
+
+{ Desinstalar (F4R): el desinstalador no corre elevado; quitar el servicio
+  pide su propio UAC. Va antes de borrar archivos, porque el servicio tiene
+  abierto ENLIPWebApi.exe. Datos, licencia y respaldos se conservan. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ErrorCode: Integer;
+  Exe: String;
+begin
+  if (CurUninstallStep <> usUninstall) or not BackendServiceExists then Exit;
+  Exe := ExpandConstant('{app}\api\ENLIPWebApi.exe');
+  if FileExists(Exe) and
+     ShellExec('runas', Exe, '--service-uninstall', ExpandConstant('{app}\api'), SW_HIDE, ewWaitUntilTerminated, ErrorCode) and
+     not BackendServiceExists then
+  begin
+    Log('Servicio ' + BackendServiceName + ' quitado.');
+    Exit;
+  end;
+  { Sin UAC: al menos se detiene (este usuario tiene permiso) para poder borrar los archivos. }
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop ' + BackendServiceName, '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+  Sleep(3000);
+  MsgBox('No se quitó el servicio de Windows del servidor de Kairo (' + BackendServiceName + ').' + #13#10#13#10 +
+         'Un administrador puede quitarlo con: sc delete ' + BackendServiceName, mbInformation, MB_OK);
 end;
