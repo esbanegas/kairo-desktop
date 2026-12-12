@@ -137,7 +137,8 @@ Source: "{#FrontendDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdir
 
 ; ── Backend (.NET 8) — skipped in Client mode ──────────────────────────────
 Source: "{#BackendDir}\*"; DestDir: "{app}\api"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb,appsettings*.json,appsettings - Copy*.json,web.config"; Check: ShouldInstallBackend
-; appsettings.json: onlyifdoesntexist preserves DB credentials on reinstall.
+; appsettings.json: onlyifdoesntexist. WriteAppSettings lo reescribe al final,
+; pero en modo automático reusa la contraseña de kairo_user existente (H-7).
 Source: "{#BackendDir}\appsettings.json"; DestDir: "{app}\api"; Flags: ignoreversion onlyifdoesntexist; Check: ShouldInstallBackend
 
 ; ── Version manifest (read by backend and Electron) ────────────────────────
@@ -808,10 +809,99 @@ begin
   end;
 end;
 
+{ Valor de una clave (p. ej. "Password") en una cadena de conexión
+  "Clave=valor;Clave=valor". Sin distinguir mayúsculas en la clave. }
+function GetConnStringValue(const Conn, Key: String): String;
+var
+  Rest: String;
+  P: Integer;
+begin
+  Result := '';
+  Rest := ';' + Conn;
+  P := Pos(';' + Lowercase(Key) + '=', Lowercase(Rest));
+  if P = 0 then Exit;
+  Rest := Copy(Rest, P + Length(Key) + 2, Length(Rest));
+  P := Pos(';', Rest);
+  if P > 0 then
+    Rest := Copy(Rest, 1, P - 1);
+  Result := Trim(Rest);
+end;
+
+function IsAlphaNumeric(const S: String): Boolean;
+var
+  I: Integer;
+  C: Char;
+begin
+  Result := S <> '';
+  for I := 1 to Length(S) do
+  begin
+    C := S[I];
+    if not (((C >= 'a') and (C <= 'z')) or ((C >= 'A') and (C <= 'Z')) or
+            ((C >= '0') and (C <= '9'))) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+{ H-7 (F4R): al reinstalar en modo automático se reusa la contraseña de
+  kairo_user que ya está en api\appsettings.json (carpeta de la app). Antes se generaba una
+  nueva en cada instalación y el backend la aplicaba con ALTER ROLE al
+  arrancar. Solo se reusa si la conexión es de kairo_user y la contraseña tiene
+  la forma de las que genera el instalador (letras y números, 12 o más); si no,
+  se genera una nueva como antes. }
+function ReadExistingAutoAppPass: String;
+var
+  Path, Text, Conn, User, Pass: String;
+  Raw: AnsiString;
+  P: Integer;
+begin
+  Result := '';
+  Path := ExpandConstant('{app}\api\appsettings.json');
+  if not FileExists(Path) then Exit;
+  if not LoadStringFromFile(Path, Raw) then
+  begin
+    Log('[H-7] No se pudo leer ' + Path + '; se genera una contraseña nueva.');
+    Exit;
+  end;
+  Text := String(Raw);
+
+  P := Pos('"ENLIP_Database"', Text);
+  if P = 0 then Exit;
+  Text := Copy(Text, P + Length('"ENLIP_Database"'), Length(Text));
+  P := Pos('"', Text);
+  if P = 0 then Exit;
+  Text := Copy(Text, P + 1, Length(Text));
+  P := Pos('"', Text);
+  if P = 0 then Exit;
+  Conn := Copy(Text, 1, P - 1);
+
+  User := GetConnStringValue(Conn, 'Username');
+  Pass := GetConnStringValue(Conn, 'Password');
+  if CompareText(User, 'kairo_user') <> 0 then
+  begin
+    Log('[H-7] La conexión existente no es de kairo_user (' + User + '); se genera una contraseña nueva.');
+    Exit;
+  end;
+  if (Length(Pass) < 12) or not IsAlphaNumeric(Pass) then
+  begin
+    Log('[H-7] La contraseña existente de kairo_user no tiene el formato esperado; se genera una nueva.');
+    Exit;
+  end;
+  Result := Pass;
+end;
+
 function GetAutoAppPass: String;
 begin
   if AutoAppPass = '' then
-    AutoAppPass := GenerateRandomPassword(16);
+  begin
+    AutoAppPass := ReadExistingAutoAppPass;
+    if AutoAppPass <> '' then
+      Log('[H-7] Se conserva la contraseña de kairo_user del appsettings.json existente.')
+    else
+      AutoAppPass := GenerateRandomPassword(16);
+  end;
   Result := AutoAppPass;
 end;
 
