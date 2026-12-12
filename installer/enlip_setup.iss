@@ -1818,6 +1818,9 @@ begin
 end;
 
 
+{ F3: la regla nueva acepta solo equipos de la red local (remoteip=localsubnet), en todos
+  los perfiles (solo "Privada" dejaria fuera a las redes marcadas como Publicas). Si ya existe
+  una regla con este nombre, no se modifica. }
 procedure OpenFirewallPortElevated;
 var
   ErrorCode: Integer;
@@ -1833,7 +1836,7 @@ begin
 
   if not ShellExec('runas', 'netsh',
        'advfirewall firewall add rule name="' + FirewallRuleName +
-       '" dir=in action=allow protocol=TCP localport=8855',
+       '" dir=in action=allow protocol=TCP localport=8855 remoteip=localsubnet',
        '', SW_HIDE, ewWaitUntilTerminated, ErrorCode) then
   begin
     Log('Firewall: fallo al elevar/lanzar, ErrorCode=' + IntToStr(ErrorCode));
