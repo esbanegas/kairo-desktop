@@ -112,7 +112,7 @@ Igual que Alpha, seleccionando canal `Beta`. Los clientes Alpha o Production no 
 ### ¿Qué hace `--build-only` internamente?
 1. Resuelve la versión SemVer completa (`get-version.ps1`, valida el canal).
 1. **F2:** `backend-compat.ps1` calcula la huella del backend y la sección `compat` (ver [§7.1](#71-compat-cuándo-hay-que-actualizar-primero-el-servidor)). Se detiene si `enlip-services` tiene cambios sin commit en el código del backend o si el `latest-{channel}.json` local no coincide con `origin/main`.
-2. Compila Electron/Vite → `frontend.zip`; compila la API .NET → `backend.zip`.
+2. Compila Electron/Vite → `frontend.zip`; compila la API .NET → `backend.zip`. **F1:** `web-into-backend.bat` compila la web de red local (`pnpm run build:lan`) y la deja en `wwwroot\` del backend, así viaja en `backend.zip` y en el instalador; se detiene si falta `wwwroot\index.html`.
 3. Compila `KairoSetup.exe` con Inno Setup, con `/DAppChannel` y `/DAppVersion` resueltos.
 4. Calcula SHA-256 y escribe `latest-{channel}.json`.
 5. Escribe `output\build_version.txt` y `output\build_channel.txt` (usados por `--publish` para verificar que no se publique el canal equivocado).

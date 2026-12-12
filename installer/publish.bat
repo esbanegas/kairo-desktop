@@ -323,6 +323,13 @@ if !ERRORLEVEL! NEQ 0 (
 )
 set "BACKEND_ZIP=%OUTPUT%\backend.zip"
 set "BACKEND_PUBLISH=%BACKEND%\bin\Release\net8.0\publish"
+
+REM F1: la web de red local va en publish\wwwroot (instalador y backend.zip).
+call "%INSTALLER%\web-into-backend.bat" "%FRONTEND%" "%BACKEND_PUBLISH%"
+if !ERRORLEVEL! NEQ 0 (
+    call :restore_version
+    exit /b 1
+)
 set "BACKEND_STAGE=%OUTPUT%\_backend_stage"
 if exist "%BACKEND_ZIP%" del "%BACKEND_ZIP%"
 if exist "%BACKEND_STAGE%" rmdir /s /q "%BACKEND_STAGE%"
@@ -362,6 +369,11 @@ if !ERRORLEVEL! GEQ 8 (
 
 if not exist "%BACKEND_STAGE%\ENLIPWebApi.exe" (
     echo [ERROR] El staging de backend.zip no contiene ENLIPWebApi.exe.
+    call :restore_version
+    exit /b 1
+)
+if not exist "%BACKEND_STAGE%\wwwroot\index.html" (
+    echo [ERROR] El staging de backend.zip no contiene wwwroot\index.html ^(web de F1^).
     call :restore_version
     exit /b 1
 )

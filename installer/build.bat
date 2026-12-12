@@ -103,6 +103,14 @@ if !ERRORLEVEL! NEQ 0 (
     exit /b 1
 )
 echo [OK] Backend publicado en: %BACKEND%\bin\Release\net8.0\publish\
+
+:: F1: la web de red local va en publish\wwwroot (la instala el .iss con el backend).
+call "%INSTALLER%\web-into-backend.bat" "%ROOT%\acg-web" "%BACKEND%\bin\Release\net8.0\publish"
+if !ERRORLEVEL! NEQ 0 (
+    call :restore_version
+    pause
+    exit /b 1
+)
 echo.
 
 :: ─────────────────────────────────────────
