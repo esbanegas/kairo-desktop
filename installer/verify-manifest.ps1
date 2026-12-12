@@ -71,6 +71,33 @@ if ($channel -eq "production") {
     Write-Check ($version -match "-$channel\.\d+$") "version lleva el sufijo esperado para el canal '$channel'"
 }
 
+# ── 2b. Seccion compat (F2 · contrato de versiones) ───────────────────────
+# Opcional: los manifiestos anteriores a F2 no la tienen y siguen siendo
+# validos (los Clientes aplican la regla anterior: Servidor >= app.version).
+function ConvertTo-VersionKey([string]$v) {
+    if ($v -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta)\.(\d+))?$') { return $null }
+    $typeRank = switch ($Matches[4]) { "alpha" { 1 } "beta" { 2 } default { 3 } }
+    $preNum = if ($Matches[5]) { [int]$Matches[5] } else { 0 }
+    return @([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], $typeRank, $preNum)
+}
+function Test-VersionLessOrEqual([string]$a, [string]$b) {
+    $ka = ConvertTo-VersionKey $a; $kb = ConvertTo-VersionKey $b
+    if (-not $ka -or -not $kb) { return $false }
+    for ($i = 0; $i -lt 5; $i++) { if ($ka[$i] -ne $kb[$i]) { return $ka[$i] -lt $kb[$i] } }
+    return $true
+}
+
+if ($manifest.PSObject.Properties.Name -contains "compat") {
+    $compat = $manifest.compat
+    Write-Host "       compat: min_backend_version=$($compat.min_backend_version) reason=$($compat.reason)"
+    Write-Check ($null -ne (ConvertTo-VersionKey ([string]$compat.min_backend_version))) "compat.min_backend_version ('$($compat.min_backend_version)') tiene formato de version"
+    Write-Check (Test-VersionLessOrEqual ([string]$compat.min_backend_version) $version) "compat.min_backend_version no supera app.version ($version)"
+    Write-Check ([string]$compat.backend_source -match '^sha256:[0-9a-f]{64}$') "compat.backend_source tiene la forma sha256:<64 hex>"
+    Write-Check (@("backend_changed", "frontend_only", "forced", "first_release") -contains [string]$compat.reason) "compat.reason ('$($compat.reason)') es un valor conocido"
+} else {
+    Write-Host "  [INFO] Manifest sin seccion compat (anterior a F2): los Clientes comparan con app.version." -ForegroundColor Yellow
+}
+
 # ── 3. Verificar que el tag y el Release existan en GitHub ─────────────────
 Write-Host "[3/4] Verificando tag y Release en GitHub (v$version)..."
 

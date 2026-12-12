@@ -29,6 +29,11 @@ REM operacion: se combina con --build-only y --all. NO cambia la version de
 REM Kairo ni el canal; solo de donde sale el instalador de PostgreSQL.
 set "OFFLINE="
 echo %* | findstr /i /c:"--offline" >nul && set "OFFLINE=1"
+REM --require-server (F2): exige que los Clientes esperen a que el Servidor
+REM tenga esta version aunque el backend no haya cambiado. Se combina con
+REM --build-only y --all.
+set "REQUIRE_SERVER="
+echo %* | findstr /i /c:"--require-server" >nul && set "REQUIRE_SERVER=1"
 
 if "%~1"=="--build-only" goto :dispatch_build
 if "%~1"=="-b" goto :dispatch_build
@@ -44,6 +49,8 @@ echo      publish.bat --publish     [alpha^|beta^|production]   [Crea release en
 echo      publish.bat --all         [alpha^|beta^|production]   [Compila y publica todo]
 echo      publish.bat --verify      [alpha^|beta^|production]   [Solo lectura: valida manifest/tag/Release/assets]
 echo.
+echo Modificadores: --offline (PostgreSQL embebido), --require-server (F2: los Clientes
+echo                esperan a que el Servidor tenga esta version aunque el backend no cambie).
 echo Si se omite el canal se preguntara de forma interactiva.
 echo.
 pause
@@ -82,6 +89,7 @@ if errorlevel 3 (set "CHANNEL=production") else if errorlevel 2 (set "CHANNEL=be
 goto :eof
 
 :menu
+set "MENU_MODE=1"
 call :prompt_channel
 echo.
 echo ============================================================
@@ -192,6 +200,44 @@ REM Reemplazar variables en GITHUB_BASE_URL usando FULL_VERSION
 set "BASE_URL=!GITHUB_BASE_URL:{repo_owner}=%REPO_OWNER%!"
 set "BASE_URL=!BASE_URL:{repo_name}=%REPO_NAME%!"
 set "BASE_URL=!BASE_URL:{version}=%FULL_VERSION%!"
+
+REM F2 - Contrato de versiones: seccion "compat" del manifiesto. Va antes de
+REM compilar para fallar rapido: se detiene si enlip-services tiene cambios sin
+REM commit en el codigo del backend o si no puede comparar con el manifiesto
+REM publicado del canal. Ver docs/acceso-web-y-servicio/fases/F2-contrato-de-versiones.md
+set "COMPAT_FILE=%TEMP%\kairo-compat-%CHANNEL%.json"
+if exist "%COMPAT_FILE%" del "%COMPAT_FILE%"
+set "COMPAT_ARGS="
+if defined REQUIRE_SERVER set "COMPAT_ARGS=-RequireServer"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%INSTALLER%\backend-compat.ps1" -BackendRepo "%ROOT%\enlip-services" -DesktopRepo "%ROOT%\kairo-desktop" -Channel "%CHANNEL%" -Version "%FULL_VERSION%" -OutFile "%COMPAT_FILE%" !COMPAT_ARGS!
+if !ERRORLEVEL! NEQ 0 (
+    echo [ERROR] No se pudo calcular la compatibilidad con el Servidor ^(F2^). No se compilo nada.
+    call :restore_version
+    exit /b 1
+)
+for /f "tokens=*" %%R in ('powershell -NoProfile -Command "(Get-Content '%COMPAT_FILE%' | ConvertFrom-Json).reason"') do set "COMPAT_REASON=%%R"
+REM Desde el menu se ofrece exigir el Servidor aunque el release sea solo de frontend.
+if defined MENU_MODE if not defined REQUIRE_SERVER if /i "!COMPAT_REASON!"=="frontend_only" (
+    choice /c SN /n /m "Release solo de frontend. Exigir de todos modos que el Servidor se actualice primero? [S/N]: "
+    if not errorlevel 2 (
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%INSTALLER%\backend-compat.ps1" -BackendRepo "%ROOT%\enlip-services" -DesktopRepo "%ROOT%\kairo-desktop" -Channel "%CHANNEL%" -Version "%FULL_VERSION%" -OutFile "%COMPAT_FILE%" -RequireServer
+        if !ERRORLEVEL! NEQ 0 (
+            echo [ERROR] No se pudo calcular la compatibilidad con el Servidor ^(F2^).
+            call :restore_version
+            exit /b 1
+        )
+    )
+)
+for /f "tokens=*" %%R in ('powershell -NoProfile -Command "(Get-Content '%COMPAT_FILE%' | ConvertFrom-Json).min_backend_version"') do set "COMPAT_MIN=%%R"
+for /f "tokens=*" %%R in ('powershell -NoProfile -Command "(Get-Content '%COMPAT_FILE%' | ConvertFrom-Json).backend_source"') do set "COMPAT_SOURCE=%%R"
+for /f "tokens=*" %%R in ('powershell -NoProfile -Command "(Get-Content '%COMPAT_FILE%' | ConvertFrom-Json).reason"') do set "COMPAT_REASON=%%R"
+del "%COMPAT_FILE%"
+if "!COMPAT_MIN!"=="" (
+    echo [ERROR] La seccion compat quedo vacia ^(F2^).
+    call :restore_version
+    exit /b 1
+)
+echo [OK] F2: min_backend_version=!COMPAT_MIN! ^(!COMPAT_REASON!^)
 
 REM Se recompila SIEMPRE, no solo "si falta". Antes, una vez que el .exe
 REM existia en assets/ nunca se volvia a tocar aunque Program.cs cambiara -
@@ -454,6 +500,11 @@ set "MANIFEST=%OUTPUT%\latest-%CHANNEL%.json"
   echo     "name": "kairo-updater.exe",
   echo     "sha256": "%UPDATER_SHA%",
   echo     "size": %UPDATER_SIZE%
+  echo   },
+  echo   "compat": {
+  echo     "min_backend_version": "!COMPAT_MIN!",
+  echo     "backend_source": "!COMPAT_SOURCE!",
+  echo     "reason": "!COMPAT_REASON!"
   echo   },
   echo   "files": {
   echo     "installer": {

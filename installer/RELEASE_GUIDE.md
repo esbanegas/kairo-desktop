@@ -111,6 +111,7 @@ Igual que Alpha, seleccionando canal `Beta`. Los clientes Alpha o Production no 
 
 ### ¿Qué hace `--build-only` internamente?
 1. Resuelve la versión SemVer completa (`get-version.ps1`, valida el canal).
+1. **F2:** `backend-compat.ps1` calcula la huella del backend y la sección `compat` (ver [§7.1](#71-compat-cuándo-hay-que-actualizar-primero-el-servidor)). Se detiene si `enlip-services` tiene cambios sin commit en el código del backend o si el `latest-{channel}.json` local no coincide con `origin/main`.
 2. Compila Electron/Vite → `frontend.zip`; compila la API .NET → `backend.zip`.
 3. Compila `KairoSetup.exe` con Inno Setup, con `/DAppChannel` y `/DAppVersion` resueltos.
 4. Calcula SHA-256 y escribe `latest-{channel}.json`.
@@ -176,6 +177,31 @@ Cada paso de git/gh (tag, push del tag, creación del Release, commit del manifi
 ```
 
 El updater construye la URL de descarga como `distribution.base_url + "/" + files.*.name` (nunca descarga el `base_url` a secas). Antes de aplicar una actualización, valida además que `app.channel` coincida con el canal local — si no coincide, la rechaza como error de tipo `channel_mismatch` en vez de aplicarla.
+
+### 7.1 `compat`: cuándo hay que actualizar primero el Servidor
+
+Desde F2 el manifiesto lleva, fuera de `files` (los updaters viejos la ignoran):
+
+```json
+"compat": {
+  "min_backend_version": "1.0.0-alpha.9",
+  "backend_source": "sha256:…",
+  "reason": "backend_changed"
+}
+```
+
+Solo lo usan las **PCs Cliente** (Standalone y Servidor actualizan backend y frontend juntos). Un Cliente se actualiza únicamente si la versión de su Servidor (`/health/version`) es **≥ `min_backend_version`**; si el Servidor no responde o informa una versión desconocida, espera y lo dice en el banner. Mientras espera vuelve a comprobar cada 30 min.
+
+| `reason` | Cuándo | Efecto en los Clientes |
+|---|---|---|
+| `frontend_only` | La huella del backend es igual a la del manifiesto anterior del canal | `min_backend_version` se hereda: **no** hace falta actualizar el Servidor |
+| `backend_changed` | Cambió el código del backend | Esperan a que el Servidor tenga esta versión: **actualiza primero la PC Servidor** |
+| `forced` | Se compiló con `--require-server` (o se respondió S en el menú) | Igual que `backend_changed` |
+| `first_release` | El manifiesto anterior no tenía `compat` | Igual que `backend_changed` |
+
+La huella es el SHA-256 de `git ls-tree -r HEAD` sobre `ENLIPWebApi`, `ENLIP.Application`, `ENLIP.Common`, `ENLIP.Domain`, `ENLIP.Infrastructure`, `Kairo.Hub`, `ShieldCore` y los archivos de compilación de la raíz. Un commit solo de `docs/`, de pruebas o de `launchSettings.json` no la cambia. `publish.bat` imprime la decisión antes de compilar.
+
+Usa `--require-server` cuando un cambio solo de frontend dependa de algo del backend que ya estaba publicado pero sin usar. Detalle: `docs/acceso-web-y-servicio/fases/F2-contrato-de-versiones.md`.
 
 ---
 
