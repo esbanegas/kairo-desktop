@@ -1808,10 +1808,12 @@ begin
 end;
 
 { Estado numérico de "sc query" (1 detenido, 2 iniciando, 3 deteniéndose,
-  4 en ejecución); no depende del idioma de Windows. 0 si no se pudo leer. }
+  4 en ejecución). 0 si no se pudo leer. La etiqueta del campo se traduce
+  ("STATE" / "ESTADO"), pero el nombre en inglés del estado no: se busca ese
+  nombre. "STOPPABLE" (en la línea de controles) no coincide con ninguno. }
 function BackendServiceState: Integer;
 var
-  ResultCode, I, P: Integer;
+  ResultCode, I: Integer;
   Output: TExecOutput;
   Line: String;
 begin
@@ -1821,17 +1823,12 @@ begin
     Exit;
   for I := 0 to GetArrayLength(Output.StdOut) - 1 do
   begin
-    Line := Output.StdOut[I];
-    if Pos('STATE', Uppercase(Line)) > 0 then
-    begin
-      P := Pos(':', Line);
-      if P > 0 then
-      begin
-        Line := Trim(Copy(Line, P + 1, Length(Line)));
-        Result := StrToIntDef(Copy(Line, 1, 1), 0);
-      end;
-      Exit;
-    end;
+    Line := Uppercase(Output.StdOut[I]);
+    if Pos('START_PENDING', Line) > 0 then Result := 2
+    else if Pos('STOP_PENDING', Line) > 0 then Result := 3
+    else if Pos('STOPPED', Line) > 0 then Result := 1
+    else if Pos('RUNNING', Line) > 0 then Result := 4;
+    if Result <> 0 then Exit;
   end;
 end;
 
