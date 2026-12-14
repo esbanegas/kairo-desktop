@@ -493,6 +493,10 @@ for %%F in ("%TARGET_INSTALLER_EXE%") do set "INSTALLER_SIZE=%%~zF"
 for %%F in ("%UPDATER_ASSET%")        do set "UPDATER_SIZE=%%~zF"
 
 REM 6. Generar latest-<channel>.json (KAIRO UPDATE MANIFEST V1.0)
+REM kairo-updater.exe va en "updater_v2", nunca en "updater": las versiones hasta
+REM beta.10 leen "updater" y se reemplazaban a si mismas en caliente, lo que con un
+REM binario nuevo deja la app cerrada (pruebas en VM 2026-12-13). Sin esa clave
+REM actualizan con el kairo-updater.exe que ya tienen; las nuevas leen updater_v2.
 set "MANIFEST=%OUTPUT%\latest-%CHANNEL%.json"
 (
   echo {
@@ -508,7 +512,7 @@ set "MANIFEST=%OUTPUT%\latest-%CHANNEL%.json"
   echo     "provider": "github_releases",
   echo     "base_url": "%BASE_URL%"
   echo   },
-  echo   "updater": {
+  echo   "updater_v2": {
   echo     "name": "kairo-updater.exe",
   echo     "sha256": "%UPDATER_SHA%",
   echo     "size": %UPDATER_SIZE%

@@ -124,6 +124,7 @@ Write-Host "[4/4] Verificando assets referenciados por el manifest..."
 
 $assetsToCheck = @($manifest.files.PSObject.Properties.Name | ForEach-Object { $manifest.files.$_ })
 if ($manifest.updater) { $assetsToCheck += $manifest.updater }
+if ($manifest.updater_v2) { $assetsToCheck += $manifest.updater_v2 }
 
 foreach ($file in $assetsToCheck) {
     $assetUrl = "$baseUrl/$($file.name)"
