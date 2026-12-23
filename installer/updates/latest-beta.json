@@ -3,39 +3,39 @@
   "schema_version": "1.0.0",
   "app": {
     "name": "Kairo POS",
-    "version": "1.0.0-beta.11",
+    "version": "1.0.0-beta.12",
     "channel": "beta",
-    "release_date": "2026-12-19T22:22:03Z"
+    "release_date": "2026-12-23T17:18:20Z"
   },
   "distribution": {
     "provider": "github_releases",
-    "base_url": "https://github.com/esbanegas/kairo-desktop/releases/download/v1.0.0-beta.11"
+    "base_url": "https://github.com/esbanegas/kairo-desktop/releases/download/v1.0.0-beta.12"
   },
   "updater_v2": {
     "name": "kairo-updater.exe",
-    "sha256": "4367e314453e1217a130654abfb92cca0ef31a32f3a8a304428357ec1f2fd456",
+    "sha256": "7f04213badafa3bd77aadea609fbc56b4b9bca11b9ae52da7bfeb1912373785a",
     "size": 78725238
   },
   "compat": {
-    "min_backend_version": "1.0.0-beta.11",
-    "backend_source": "sha256:f4ff5feaa9589ce6853a29ee3c043e645b82e38b9b9f9d09558adf26f0415348",
-    "reason": "first_release"
+    "min_backend_version": "1.0.0-beta.12",
+    "backend_source": "sha256:1f9fdcc0ee0fd74f90e438ce53567942569c5756ca98f1627dc6295f93dd5174",
+    "reason": "backend_changed"
   },
   "files": {
     "installer": {
       "name": "KairoSetup.exe",
-      "sha256": "a05cddf37ce338d5da6961a70aa193ce9028afa3d661c5700ae241e6f17348e7",
-      "size": 159637923
+      "sha256": "672c376c1244bb8efd3835dd5720d9d7da0441722c1260404b2cb9d0137d18ad",
+      "size": 159903168
     },
     "frontend": {
       "name": "frontend.zip",
-      "sha256": "331ec7508f5c7d5898b28b44941a686381013da6ce841eb0ee5a2a669422b750",
-      "size": 7841934
+      "sha256": "c0704414ceb95994a421e6695a52a46bc773e7a90b3d49ff63f3c6ebbc8e4c43",
+      "size": 7913751
     },
     "backend": {
       "name": "backend.zip",
-      "sha256": "8dd7ba24e1c7143d9d3d8b11b037a6c7143a760ff4f92bc0f05b30ab7d305442",
-      "size": 71942594
+      "sha256": "81277703a392730c9f4c6d5953dc1a5f906e38471c759bb3d6692dbe7c7da6ba",
+      "size": 72277927
     }
   },
   "update_policy": {
